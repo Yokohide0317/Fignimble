@@ -346,6 +346,35 @@ def test_deferred_cache_snapshot_does_not_hardlink_metadata(tmp_path):
         s.close()
 
 
+def test_repeated_deferred_checks_reuse_sprite_files(tmp_path):
+    s = _single_figure_session(tmp_path)
+    completed = threading.Event()
+    try:
+        first = s.api_figure({"name": "fig1"})
+        assert not first.get("error"), first.get("error")
+        sprites = s.cache / "sprites"
+        original = {p.name for p in sprites.glob("*.png")}
+        s.on_event = lambda event: completed.set() if event.get("event") == "quality_ready" else None
+
+        for iteration in range(2):
+            completed.clear()
+            s._schedule_full("fig1", s._render_px, s.dark, s._revision, s._sig, "quality", 0)
+            assert completed.wait(45)
+            with s._deferred_condition:
+                assert s._deferred_condition.wait_for(lambda: s._deferred_active is None, timeout=10)
+            assert {p.name for p in sprites.glob("*.png")} == original
+            if iteration == 0:
+                retired = s._deferred_cache_dirs["fig1"]
+
+        result = s.renders["fig1"][2]
+        assert not retired.exists()
+        assert all(Path(item["sprite"]["file"]).exists() and str(retired) not in item["sprite"]["file"]
+                   for item in result["elements"] + result["labels"] if item.get("sprite"))
+        assert Path(result["thumb"]).exists() and str(retired) not in result["thumb"]
+    finally:
+        s.close()
+
+
 def test_preview_edit_rolls_back_when_resulting_figure_fails(tmp_path):
     s = _single_figure_session(tmp_path)
     try:
