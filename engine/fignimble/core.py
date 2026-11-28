@@ -225,6 +225,7 @@ class Session:
         self._deferred_cache_dirs: dict[str, Path] = {}
         self._deferred_root = self.cache / "deferred" / uuid.uuid4().hex
         self._quality_errors: dict[str, tuple[int, str]] = {}
+        self._background_errors: dict[str, tuple[str, int, float, bool]] = {}
         self.on_event = None
         self.closed = False
         self.current: str | None = None
@@ -311,6 +312,7 @@ class Session:
         self._revision += 1
         self.preview_renders.clear()
         self._quality_errors.clear()
+        self._background_errors.clear()
         with self._deferred_condition:
             self._deferred_pending = None
             self._deferred_background.clear()
@@ -357,6 +359,8 @@ class Session:
                     got = self.renders.get(name)
                     px = got[1] if got else 4.0
                     r = got[2] if got else {}
+                    if self._background_errors.get(name) == (self._sig, self._revision, px, self.dark):
+                        continue
                     if (got and got[0] == self._sig and r.get("revision") == self._revision
                             and r.get("dark", False) == self.dark):
                         continue
@@ -578,6 +582,7 @@ class Session:
             old_cache = self._deferred_cache_dirs.get(job["name"])
             self.renders[job["name"]] = (job["signature"], job["px"], result)
             self._quality_errors.pop(job["name"], None)
+            self._background_errors.pop(job["name"], None)
             self._deferred_cache_dirs[job["name"]] = cache
             if old_cache and old_cache != cache:
                 shutil.rmtree(old_cache, ignore_errors=True)
@@ -590,10 +595,11 @@ class Session:
         return True
 
     def _fail_deferred(self, job: dict, error: str):
-        if job["purpose"] != "quality":
-            return
         with self.edit_lock:
             if not self._job_is_current(job):
+                return
+            if job["purpose"] == "background":
+                self._background_errors[job["name"]] = (job["signature"], job["revision"], job["px"], job["dark"])
                 return
             self._quality_errors[job["name"]] = (job["revision"], error)
             preview = self.preview_renders.get(job["name"])
