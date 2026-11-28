@@ -99,6 +99,60 @@ def test_quality_render_preserves_unrelated_background_job(tmp_path):
         s.close()
 
 
+def test_failed_background_render_does_not_starve_later_figures(tmp_path):
+    project = tmp_path / "demo"
+    shutil.copytree(ROOT / "tests" / "fixtures" / "demo", project,
+                    ignore=shutil.ignore_patterns(".fignimble", "__pycache__"))
+    good_source = (project / "fig1.py").read_text()
+    (project / "fig1.py").write_text("from fignimble import *\nfig = Figure(width=20, height=20)\n"
+                                      "raise RuntimeError('broken background figure')\n")
+    s = Session(str(project), sys.executable)
+    failed, rendered, rendered_again = threading.Event(), threading.Event(), threading.Event()
+    scheduled = []
+    try:
+        s._render_background = lambda: None
+        (s.cache / "sprites").mkdir()
+        schedule = s._schedule_full
+        finish = s._finish_deferred
+
+        def record_schedule(name, px, dark, revision, signature, purpose, delay):
+            scheduled.append(name)
+            return schedule(name, px, dark, revision, signature, purpose, delay)
+
+        def record_finish(job, result, cache):
+            accepted = finish(job, result, cache)
+            if job["purpose"] == "background":
+                (failed if result.get("error") else rendered).set()
+                if job["name"] == "fig1" and not result.get("error"):
+                    rendered_again.set()
+            return accepted
+
+        s._schedule_full = record_schedule
+        s._finish_deferred = record_finish
+        render_background = Session._render_background.__get__(s)
+        render_background()
+        assert failed.wait(30)
+        with s._deferred_condition:
+            assert s._deferred_condition.wait_for(lambda: s._deferred_active is None, timeout=10)
+
+        render_background()
+
+        assert scheduled == ["fig1", "fig2"]
+        assert rendered.wait(45)
+        with s._deferred_condition:
+            assert s._deferred_condition.wait_for(lambda: s._deferred_active is None, timeout=10)
+        assert s.renders["fig2"][2]["quality"] == "full"
+        assert Path(s.renders["fig2"][2]["thumb"]).exists()
+
+        (project / "fig1.py").write_text(good_source)
+        render_background()
+        render_background()
+        assert scheduled == ["fig1", "fig2", "fig1"]
+        assert rendered_again.wait(45)
+    finally:
+        s.close()
+
+
 def test_preview_render_is_not_full_quality(tmp_path):
     s = _single_figure_session(tmp_path)
     try:
