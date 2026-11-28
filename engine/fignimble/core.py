@@ -500,6 +500,9 @@ class Session:
         cache = self._deferred_root / uuid.uuid4().hex
         cache.mkdir(parents=True)
         with self.render_lock:
+            outside = self.cache / "outside.json"
+            if outside.is_file():
+                shutil.copy2(outside, cache / outside.name)
             for directory in ("pieces", "sprites", "images"):
                 source = self.cache / directory
                 if source.is_dir():
