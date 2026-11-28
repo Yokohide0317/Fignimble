@@ -1357,8 +1357,10 @@ class Renderer:
         return {"file": str(out), "x": x - pad, "y": y - pad, "w": W, "h": H}
 
     def render(self, file: str, px_per_mm: float = 12.0, sprites: bool = True, thumb_px: int = 320,
-               dark: bool = False) -> dict:
-        """Run and draw a figure file: what the editor shows and edits. `dark`: its dark version."""
+               dark: bool = False, mode: str = "full", revision: int = 0) -> dict:
+        """Run and draw a figure file. Preview resolves editable geometry and sprites; full adds quality checks."""
+        if mode not in {"preview", "full"}:
+            raise ValueError(f"unknown render mode {mode}")
         self._docs.clear()
         self.dark = dark
         file = str(self.resolve(file))
@@ -1366,28 +1368,34 @@ class Renderer:
         try:
             fig = self.run_figure(file)
         except Exception:                              # noqa: BLE001
-            return {"figure": name, "file": str(Path(file).resolve()), "error": _user_traceback(Path(file).name)}
+            return {"figure": name, "file": str(Path(file).resolve()), "error": _user_traceback(Path(file).name),
+                    "quality": mode, "qualityPending": False, "revision": revision, "pxPerMM": px_per_mm,
+                    "dark": dark}
         self._stack, self.used = [Path(file).resolve()], {Path(file).resolve()}
         pieces, infos, labels = self.pieces(fig)
         self._note_outside(file)
-        doc = self.compose(fig, pieces)
-        out = self.cache / "out"
-        page = doc[0]
-        z = thumb_px / max(page.rect.width, page.rect.height)
-        thumb = out / f"{name}{'.dark' if dark else ''}.thumb.png"
-        page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False).save(str(thumb))
+        thumb = None
+        if mode == "full":
+            doc = self.compose(fig, pieces)
+            page = doc[0]
+            z = thumb_px / max(page.rect.width, page.rect.height)
+            thumb = self.cache / "out" / f"{name}{'.dark' if dark else ''}.thumb.png"
+            page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False).save(str(thumb))
         by_oid = {i["oid"]: i for i in infos + labels}
         if sprites:
             for pc in pieces:
                 if pc.oid in by_oid:
                     by_oid[pc.oid]["sprite"] = self.sprite(pc, px_per_mm)
         st, lab = fig.style, fig.labels
-        return {
+        result = {
             "figure": name,
             "file": str(Path(file).resolve()),
             "size": [fig.width, fig.height],
             "background": self.c(fig.props["background"]),
             "dark": dark,
+            "quality": mode,
+            "qualityPending": mode == "preview",
+            "revision": revision,
             "figureSite": fig.site,
             "figureProps": _jsonable(fig.props),
             "style": {"props": _jsonable(st.props), "site": st.site, "rc": _jsonable(st.rc),
@@ -1401,11 +1409,13 @@ class Renderer:
             "labels": labels,
             "guides": [{"x": g["x"], "y": g["y"], "site": g["site"]} for g in fig.guides],
             "caption": {"text": fig.caption_text, "site": fig.caption_site},
-            "warnings": self.preflight(fig, pieces, infos, labels),
-            "thumb": str(thumb),
             "pxPerMM": px_per_mm,
             "outside": self.outside_files(file),
         }
+        if mode == "full":
+            result["warnings"] = self.preflight(fig, pieces, infos, labels)
+            result["thumb"] = str(thumb)
+        return result
 
     # --- checks ---
 
