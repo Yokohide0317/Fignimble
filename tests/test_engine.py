@@ -188,6 +188,48 @@ def test_background_render_registers_external_dependencies(tmp_path):
         s.close()
 
 
+def test_deferred_quality_preserves_external_panel_imports(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    figure = project / "fig1.py"
+    empty = "from fignimble import *\nfig = Figure(width=40, height=40)\n"
+    figure.write_text(empty)
+    helper = tmp_path / "panel_labels.py"
+    helper.write_text("LABEL = 'Original label'\n")
+    panel = tmp_path / "panel.py"
+    panel.write_text("from panel_labels import LABEL\n\ndef draw(fig):\n    fig.text(0.5, 0.5, LABEL)\n")
+    dependencies = sorted(map(str, (helper.resolve(), panel.resolve())))
+
+    s = Session(str(project), sys.executable)
+    events = queue.Queue()
+    s.on_event = lambda event: events.put(event) if event["event"].startswith("quality_") else None
+    try:
+        s.api_figure({"name": "fig1"})
+        expected_label = "Original label"
+        # The first edit discovers the imports. Later moves reuse the panel once the dependency fingerprint is warm.
+        for x in (2, 3, 4, 5):
+            if x == 5:
+                registered = s.fingerprint()
+                expected_label = "Updated external label"
+                helper.write_text(f"LABEL = {expected_label!r}\n")
+                assert s.fingerprint() != registered
+            response = s.write_source({"file": str(figure), "figure": "fig1", "renderMode": "preview",
+                                       "text": empty + f'fig.panel("../panel.py", x={x}, y=2, w=20, h=20)\n'})
+            preview = response["figure"]
+            assert preview["qualityPending"] is True
+            assert preview["outside"] == dependencies
+
+            ready = events.get(timeout=45)
+            assert ready["event"] == "quality_ready"
+            assert ready["revision"] == preview["revision"]
+            assert ready["result"]["qualityPending"] is False
+            assert ready["result"]["outside"] == s.outside["fig1"] == dependencies
+            for render in (preview, ready["result"]):
+                assert any(t["text"] == expected_label for t in el(render, "panel")["texts"])
+    finally:
+        s.close()
+
+
 def test_preview_render_is_not_full_quality(tmp_path):
     s = _single_figure_session(tmp_path)
     try:
@@ -326,17 +368,22 @@ def test_deferred_cache_snapshot_does_not_hardlink_metadata(tmp_path):
         metadata = pieces / "panel.json"
         entries = pieces / "panel.entries.json"
         pdf = pieces / "panel.pdf"
+        outside = s.cache / "outside.json"
         metadata.write_text("original metadata")
         entries.write_text("original entries")
         pdf.write_bytes(b"immutable pdf")
+        outside.write_text("{}")
 
         snapshot = s._snapshot_cache({})
         snapshot_metadata = snapshot / "pieces" / metadata.name
         snapshot_entries = snapshot / "pieces" / entries.name
         snapshot_pdf = snapshot / "pieces" / pdf.name
+        snapshot_outside = snapshot / outside.name
         assert not metadata.samefile(snapshot_metadata)
         assert not entries.samefile(snapshot_entries)
         assert pdf.samefile(snapshot_pdf)
+        assert not outside.samefile(snapshot_outside)
+        assert snapshot_outside.read_text() == outside.read_text()
 
         snapshot_metadata.write_text("deferred metadata")
         snapshot_entries.write_text("deferred entries")
