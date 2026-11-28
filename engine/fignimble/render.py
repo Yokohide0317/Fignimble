@@ -214,6 +214,7 @@ class Renderer:
         self.raster_dpi = 600                    # what panels draw their rasters at (imshow, rasterized scatters)
         self._stack: list[Path] = []             # the figure files being drawn, outermost first (fig.figure nests)
         self.used: set[Path] = set()             # the files the last render read, for an export's provenance
+        self._cached_watch_modules: set[str] = set()  # modules associated with cached panels, for watching
         # files outside the project that figures read (pictures, panel code and the modules it imports), by figure
         # file: watched like the project's own, and kept on disk so that a fresh process knows them too
         self._outside: dict[str, list[str]] = {}
@@ -253,6 +254,7 @@ class Renderer:
         dirs = {os.path.dirname(f) for f in files if f.endswith(".py")}
         if dirs:
             files.update(_outside_modules(dirs))
+        files.update(self._cached_watch_modules)
         key, new = str(Path(file).resolve()), sorted(files)
         if self._outside.get(key, []) == new:
             return
@@ -282,6 +284,7 @@ class Renderer:
         file = self.resolve(file)
         self._enter()
         self._purge_modules()
+        self._cached_watch_modules.clear()
         api._FIGURES.clear()
         plt.close("all")
         runpy.run_path(str(Path(file).resolve()), run_name="__fignimble__")
@@ -407,7 +410,7 @@ class Renderer:
         if pdf.exists() and meta.exists():
             cached = json.loads(meta.read_text())
             if not external or "outsideModules" in cached:
-                self.used.update(Path(f) for f in cached.get("outsideModules", []))
+                self._cached_watch_modules.update(cached.get("outsideModules", []))
                 return {"pdf": str(pdf), "key": key, **cached}
         # the panel code's Python warnings (deprecations in the libraries it uses, say) are kept with the panel,
         # not printed, so they don't bury the messages that matter
@@ -425,10 +428,8 @@ class Renderer:
                                   for w_ in caught if w_.message))
         metadata = {"margins": margins, "entries": entries, "texts": found, "marks": marks, "warnings": said}
         if external:
-            # Cache hits skip the panel's imports, including in a fresh deferred worker.
-            imported = _outside_modules({str(path.parent)})
-            metadata["outsideModules"] = sorted(imported)
-            self.used.update(Path(f) for f in imported)
+            # Cache hits skip imports. Keep the directory's loaded modules for file watching.
+            metadata["outsideModules"] = sorted(_outside_modules({str(path.parent)}))
         _write(pdf, data)
         meta.write_text(json.dumps(metadata))
         ekey = _h("entries", code, None if fn else props["source"], props["function"], props["args"], rc, deps)
