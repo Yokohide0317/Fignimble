@@ -190,6 +190,17 @@ def outside_stats(files) -> list:
     return out
 
 
+def _outside_modules(dirs: set[str]) -> set[str]:
+    files = set()
+    for mod in list(sys.modules.values()):
+        f = getattr(mod, "__file__", None) or ""
+        if f and f.endswith(".py"):
+            f = os.path.abspath(f)
+            if any(f.startswith(d + os.sep) for d in dirs) and not _is_library(f):
+                files.add(f)
+    return files
+
+
 class Renderer:
     def __init__(self, project: str, cache: str | None = None):
         self.project = Path(project).resolve()
@@ -241,12 +252,7 @@ class Renderer:
         files = {str(f) for f in self.used if not str(f).startswith(root)}
         dirs = {os.path.dirname(f) for f in files if f.endswith(".py")}
         if dirs:
-            for mod in list(sys.modules.values()):
-                f = getattr(mod, "__file__", None) or ""
-                if f and f.endswith(".py"):
-                    f = os.path.abspath(f)
-                    if any(f.startswith(d + os.sep) for d in dirs) and not _is_library(f):
-                        files.add(f)
+            files.update(_outside_modules(dirs))
         key, new = str(Path(file).resolve()), sorted(files)
         if self._outside.get(key, []) == new:
             return
@@ -397,8 +403,12 @@ class Renderer:
                  round(h, 3), rc, deps, bool(collect), background, props.get("texts") or {}, props.get("colors") or {},
                  props.get("text_style") or {})
         pdf, meta = self.cache / "pieces" / f"{key}.pdf", self.cache / "pieces" / f"{key}.json"
+        external = path is not None and not path.is_relative_to(self.project)
         if pdf.exists() and meta.exists():
-            return {"pdf": str(pdf), "key": key, **json.loads(meta.read_text())}
+            cached = json.loads(meta.read_text())
+            if not external or "outsideModules" in cached:
+                self.used.update(Path(f) for f in cached.get("outsideModules", []))
+                return {"pdf": str(pdf), "key": key, **cached}
         # the panel code's Python warnings (deprecations in the libraries it uses, say) are kept with the panel,
         # not printed, so they don't bury the messages that matter
         with warnings.catch_warnings(record=True) as caught:
@@ -413,13 +423,17 @@ class Renderer:
                 return {"error": _user_traceback(where)}
         said = list(dict.fromkeys(f"{w_.category.__name__}: {str(w_.message).strip().splitlines()[0]}"
                                   for w_ in caught if w_.message))
+        metadata = {"margins": margins, "entries": entries, "texts": found, "marks": marks, "warnings": said}
+        if external:
+            # Cache hits skip the panel's imports, including in a fresh deferred worker.
+            imported = _outside_modules({str(path.parent)})
+            metadata["outsideModules"] = sorted(imported)
+            self.used.update(Path(f) for f in imported)
         _write(pdf, data)
-        meta.write_text(json.dumps({"margins": margins, "entries": entries, "texts": found, "marks": marks,
-                                    "warnings": said}))
+        meta.write_text(json.dumps(metadata))
         ekey = _h("entries", code, None if fn else props["source"], props["function"], props["args"], rc, deps)
         (self.cache / "pieces" / f"{ekey}.entries.json").write_text(json.dumps(entries))
-        return {"pdf": str(pdf), "key": key, "margins": margins, "entries": entries, "texts": found, "marks": marks,
-                "warnings": said}
+        return {"pdf": str(pdf), "key": key, **metadata}
 
     def _panel_aligned(self, props, w, h, rc, deps, collect, base, target, background=None) -> tuple[str, dict]:
         """The panel redrawn with its plot area at `target` margins (mm): (pdf, {texts, marks})."""
