@@ -554,6 +554,16 @@ class Session:
             if result.get("error"):
                 self._fail_deferred(job, result["error"])
                 return False
+            outside = list(result.get("outside") or [])
+            if outside != self.outside.get(job["name"], []):
+                if outside:
+                    self.outside[job["name"]] = outside
+                else:
+                    self.outside.pop(job["name"], None)
+                self._signature_changed(self.fingerprint())
+                job["signature"], job["revision"] = self._sig, self._revision
+                if not self._job_is_current(job):
+                    return False
             result.update({"quality": "full", "qualityPending": False, "revision": job["revision"],
                            "pxPerMM": job["px"], "dark": job["dark"]})
             with self.render_lock:

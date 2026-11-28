@@ -153,6 +153,41 @@ def test_failed_background_render_does_not_starve_later_figures(tmp_path):
         s.close()
 
 
+def test_background_render_registers_external_dependencies(tmp_path):
+    project = tmp_path / "demo"
+    shutil.copytree(ROOT / "tests" / "fixtures" / "demo", project,
+                    ignore=shutil.ignore_patterns(".fignimble", "__pycache__"))
+    outside = tmp_path / "outside.png"
+    shutil.copy2(ROOT / "tests" / "fixtures" / "demo" / "images" / "cells.png", outside)
+    (project / "fig2.py").write_text("from fignimble import *\nfig = Figure(width=20, height=20)\n"
+                                      f"fig.image({str(outside)!r}, x=2, y=2, w=10, h=10)\n")
+    s = Session(str(project), sys.executable)
+    rendered = threading.Event()
+    try:
+        s._render_background = lambda: None
+        s.api_figure({"name": "fig1"})
+        s.current = "fig1"
+        s.on_event = lambda event: rendered.set() if event.get("event") == "rendered" else None
+        previous_revision = s._revision
+        render_background = Session._render_background.__get__(s)
+        render_background()
+
+        assert rendered.wait(45)
+        with s._deferred_condition:
+            assert s._deferred_condition.wait_for(lambda: s._deferred_active is None, timeout=10)
+        assert s.outside["fig2"] == [str(outside.resolve())]
+        assert s.renders["fig2"][2]["outside"] == [str(outside.resolve())]
+        assert s._revision > previous_revision
+        assert s.renders["fig2"][0] == s._sig == s.fingerprint()
+        assert s.renders["fig2"][2]["revision"] == s._revision
+
+        registered = s.fingerprint()
+        outside.write_bytes(outside.read_bytes() + b"changed")
+        assert s.fingerprint() != registered
+    finally:
+        s.close()
+
+
 def test_preview_render_is_not_full_quality(tmp_path):
     s = _single_figure_session(tmp_path)
     try:
