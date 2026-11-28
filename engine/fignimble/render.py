@@ -304,6 +304,13 @@ class Renderer:
                 items.append((str(p.relative_to(self.project)), st.st_mtime_ns, st.st_size))
         return _h(sorted(items), outside_stats(self.outside_files()))
 
+    def _cache_key_path(self, path) -> str:
+        path = Path(path).resolve()
+        try:
+            return str(path.relative_to(self.cache.resolve()))
+        except ValueError:
+            return str(path)
+
     # --- pieces ---
 
     def _doc(self, path: str) -> pymupdf.Document:
@@ -689,14 +696,14 @@ class Renderer:
         info = {"code": {"file": str(path), "line": 1}, "natural": [W, H], "dest": [round(v, 4) for v in dest],
                 "figure": path.stem if path.parent == self.project else None,
                 "scale": round(dest[2] / W, 4)}
-        return Piece(oid, "figure", box, _h("fig", str(out), dest), draw, meta=meta), info
+        return Piece(oid, "figure", box, _h("fig", self._cache_key_path(out), dest), draw, meta=meta), info
 
     def _raster(self, src: Path, crop, opacity: float, aspect_box: float | None, rotation: float = 0,
                 flip: str | None = None) -> tuple[str, int, int]:
         """A PNG of a raster picture cropped, mirrored and turned (and cut to `aspect_box` for "cover"):
         (path, px wide, px high)."""
         st = src.stat()
-        key = _h("img", str(src), st.st_mtime_ns, st.st_size, crop, opacity, aspect_box, rotation, flip)
+        key = _h("img", self._cache_key_path(src), st.st_mtime_ns, st.st_size, crop, opacity, aspect_box, rotation, flip)
         out = self.cache / "images" / f"{key}.png"
         from PIL import Image
         if out.exists():
@@ -733,7 +740,7 @@ class Renderer:
     def _mirrored(self, src: Path, flip: str) -> Path:
         """A PDF of a PDF or SVG picture mirrored left to right ("h") or top to bottom ("v"), still vector."""
         st = src.stat()
-        out = self.cache / "images" / f"{_h('mirror', str(src), st.st_mtime_ns, st.st_size, flip)}.pdf"
+        out = self.cache / "images" / f"{_h('mirror', self._cache_key_path(src), st.st_mtime_ns, st.st_size, flip)}.pdf"
         if not out.exists():
             r = self._doc(str(src))[0].rect
             doc = pymupdf.open()
@@ -785,7 +792,7 @@ class Renderer:
             elif fit == "cover":
                 clip = _cover_clip(clip, (h / w) if quarter else (w / h))
             st = src.stat()
-            key = _h("vec", str(src), st.st_mtime_ns, st.st_size, tuple(clip), dest, rot)
+            key = _h("vec", self._cache_key_path(src), st.st_mtime_ns, st.st_size, tuple(clip), dest, rot)
 
             def draw(page, ox, oy, clip=clip, dest=dest):
                 rect = pymupdf.Rect(ox + dest[0] * MM, oy + dest[1] * MM, ox + (dest[0] + dest[2]) * MM,
@@ -796,7 +803,7 @@ class Renderer:
             return Piece(oid, "image", box, key, draw, meta=meta)
         png, pw, ph = self._raster(src, p["crop"], p["opacity"], (w / h) if fit == "cover" else None, rot, p.get("flip"))
         dest = _contain(pw / ph, w, h) if fit == "contain" else (0, 0, w, h)
-        key = _h("ras", png, dest)
+        key = _h("ras", self._cache_key_path(png), dest)
 
         def draw(page, ox, oy, dest=dest):
             rect = pymupdf.Rect(ox + dest[0] * MM, oy + dest[1] * MM, ox + (dest[0] + dest[2]) * MM,
@@ -1077,7 +1084,8 @@ class Renderer:
             def draw(page, ox, oy, pdf=pdf, w=box[2], h=box[3], rot=rot):
                 page.show_pdf_page(pymupdf.Rect(ox, oy, ox + w * MM, oy + h * MM), self._doc(pdf), 0,
                                    keep_proportion=False, rotate=-rot)
-            pieces.append(Piece(oid, "panel", box, _h("p", pdf, rot), draw, meta={"pdf": pdf, "scale": 1.0}))
+            pieces.append(Piece(oid, "panel", box, _h("p", self._cache_key_path(pdf), rot), draw,
+                                meta={"pdf": pdf, "scale": 1.0}))
         if table_page:
             _stack_table(fig, pieces, infos)
         label_pieces, label_infos = self._labels(fig, panels, family)
@@ -1230,7 +1238,7 @@ class Renderer:
             by = dest[1] + m + h if "upper" in corner else dest[1] + dest[3] - m
         box = (min(bx, bx + bar / 2 - tw / 2), by - h, w, h)
         col = rgb(p["color"])
-        key = _h("scalebar", bar, p["thickness"], tpdf, tw, th, col, box[2:], bx - box[0])
+        key = _h("scalebar", bar, p["thickness"], self._cache_key_path(tpdf), tw, th, col, box[2:], bx - box[0])
 
         def draw(page, ox, oy):
             x0 = ox + (bx - box[0]) * MM
@@ -1901,7 +1909,7 @@ def _reading_order(items):
 def _pdf_piece(r: Renderer, oid, kind, box, pdf, meta=None) -> Piece:
     def draw(page, ox, oy, pdf=pdf, w=box[2], h=box[3]):
         r._show_pdf(pdf, page, pymupdf.Rect(ox, oy, ox + w * MM, oy + h * MM))
-    return Piece(oid, kind, box, _h(kind, pdf, box[2], box[3]), draw, meta=meta or {})
+    return Piece(oid, kind, box, _h(kind, r._cache_key_path(pdf), box[2], box[3]), draw, meta=meta or {})
 
 
 def _dashes(dash, width):
@@ -1958,7 +1966,7 @@ def _bracket_piece(r: Renderer, oid, e, pdf, tw, th) -> Piece:
     gap = 0.4
     top = p["y"] - th - gap
     box = (min(x0, (x0 + x1) / 2 - tw / 2), top, max(x1 - x0, tw), th + gap + p["tick"])
-    key = _h("bracket", pdf, x1 - x0, p["tick"], p["width"], r.c(p["color"]), box[2:])
+    key = _h("bracket", r._cache_key_path(pdf), x1 - x0, p["tick"], p["width"], r.c(p["color"]), box[2:])
 
     def draw(page, ox, oy):
         # coordinates relative to the box's top-left
