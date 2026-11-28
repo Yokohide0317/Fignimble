@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="860" viewBox="0 0 1280 860" role="img" aria-labelledby="title desc">
+  <title id="title">Incremental preview rendering in Fignimble</title>
+  <desc id="desc">Current and proposed edit paths. Today a committed move writes Python, renders pieces, composes the complete PDF and thumbnail, runs preflight and returns the UI state. Proposed first phase writes Python in order, reuses cached pieces, returns the preview first, and defers thumbnail composition and preflight until idle. Full quality export is unchanged.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#64748b"/></marker>
+    <style>text{font-family:Arial,Helvetica,sans-serif;fill:#142638}.title{font-size:34px;font-weight:700}.subtitle{font-size:19px;fill:#475569}.heading{font-size:23px;font-weight:700}.label{font-size:18px;font-weight:700}.small{font-size:16px;fill:#475569}.note{font-size:16px;fill:#334155}.arrow{stroke:#64748b;stroke-width:2.3;fill:none;marker-end:url(#arrow)}.step{fill:#fff;stroke:#b9c5d1;stroke-width:1.5}.expensive{fill:#fff2df;stroke:#d18a36;stroke-width:1.5}.fast{fill:#e6f4f3;stroke:#188179;stroke-width:1.7}.deferred{fill:#eff3f8;stroke:#7f93a8;stroke-dasharray:6 5;stroke-width:1.5}</style>
+  </defs>
+  <rect width="1280" height="860" rx="16" fill="#f8fafc"/>
+  <rect x="30" y="30" width="1220" height="800" rx="18" fill="#fff" stroke="#dbe3eb"/>
+  <text x="62" y="79" class="title">Incremental preview rendering in Fignimble</text>
+  <text x="62" y="111" class="subtitle">Proposal · keep Python as the source of truth, shorten the edit-to-preview path.</text>
+  <rect x="60" y="137" width="555" height="589" rx="14" fill="#f7f9fc" stroke="#e0e6ee"/>
+  <rect x="665" y="137" width="555" height="589" rx="14" fill="#f7f9fc" stroke="#e0e6ee"/>
+  <text x="84" y="176" class="heading">Current · committed edit</text>
+  <text x="689" y="176" class="heading">Proposed · first phase</text>
+  <!-- Current -->
+  <g text-anchor="middle">
+    <rect x="105" y="199" width="465" height="53" rx="8" class="step"/><text x="337.5" y="231" class="label">Move / resize a panel</text>
+    <path d="M337.5 252V274" class="arrow"/>
+    <rect x="105" y="275" width="465" height="61" rx="8" class="step"/><text x="337.5" y="299" class="label">Commit Python source edit</text><text x="337.5" y="321" class="small">Preserve edit order and undo</text>
+    <path d="M337.5 336V358" class="arrow"/>
+    <rect x="105" y="359" width="465" height="70" rx="8" class="step"/><text x="337.5" y="386" class="label">Resolve figure &amp; panel pieces</text><text x="337.5" y="410" class="small">Use existing piece and sprite caches</text>
+    <path d="M337.5 429V451" class="arrow"/>
+    <rect x="105" y="452" width="465" height="106" rx="8" class="expensive"/><text x="337.5" y="479" class="label">Compose whole-figure PDF</text><text x="337.5" y="505" class="label">Generate thumbnail + sprites</text><text x="337.5" y="534" class="small">Run preflight before returning</text>
+    <path d="M337.5 558V580" class="arrow"/>
+    <rect x="105" y="581" width="465" height="59" rx="8" class="step"/><text x="337.5" y="605" class="label">Return updated preview to GUI</text><text x="337.5" y="626" class="small">Full render result</text>
+  </g>
+  <text x="84" y="676" class="note">Drag-time temporary sprites already exist.</text>
+  <text x="84" y="700" class="note">The costly work is on the committed-edit path.</text>
+  <!-- Proposed -->
+  <g text-anchor="middle">
+    <rect x="710" y="199" width="465" height="53" rx="8" class="step"/><text x="942.5" y="231" class="label">Move / resize a panel</text>
+    <path d="M942.5 252V274" class="arrow"/>
+    <rect x="710" y="275" width="465" height="61" rx="8" class="step"/><text x="942.5" y="299" class="label">Commit Python source edit</text><text x="942.5" y="321" class="small">Preserve edit order and undo</text>
+    <path d="M942.5 336V358" class="arrow"/>
+    <rect x="710" y="359" width="465" height="70" rx="8" class="step"/><text x="942.5" y="386" class="label">Resolve figure &amp; panel pieces</text><text x="942.5" y="410" class="small">Reuse unchanged pieces / sprites</text>
+    <path d="M942.5 429V451" class="arrow"/>
+    <rect x="710" y="452" width="465" height="63" rx="8" class="fast"/><text x="942.5" y="477" class="label">Return preview first</text><text x="942.5" y="500" class="small">Current geometry, sprites and revision</text>
+    <path d="M942.5 515V548" class="arrow" stroke-dasharray="5 5"/>
+    <rect x="710" y="549" width="465" height="91" rx="8" class="deferred"/><text x="942.5" y="577" class="label">Deferred · latest revision only</text><text x="942.5" y="602" class="small">Whole-figure composition for thumbnail</text><text x="942.5" y="625" class="small">Preflight and metadata refresh</text>
+  </g>
+  <text x="689" y="676" class="note">Coalesce rendering, never source edits.</text>
+  <text x="689" y="700" class="note">Do not apply stale deferred results.</text>
+  <rect x="60" y="751" width="1160" height="52" rx="8" fill="#eaf0f7"/>
+  <text x="640" y="782" text-anchor="middle" class="label">Full-quality PDF export remains on the existing path. No measured speedup claimed.</text>
+</svg>
