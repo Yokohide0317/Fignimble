@@ -554,7 +554,15 @@ class Session:
             if result.get("error"):
                 self._fail_deferred(job, result["error"])
                 return False
-            outside = list(result.get("outside") or [])
+            outside = set(result.get("outside") or [])
+            code_dirs = {Path(path).resolve().parent for path in outside if path.endswith(".py")}
+            for path in self.outside.get(job["name"], []):
+                old = Path(path).resolve()
+                if old.suffix == ".py" and any(directory == old.parent or directory in old.parents
+                                                for directory in code_dirs):
+                    outside.add(str(old))
+            outside = sorted(outside)
+            result["outside"] = outside
             if outside != self.outside.get(job["name"], []):
                 if outside:
                     self.outside[job["name"]] = outside
