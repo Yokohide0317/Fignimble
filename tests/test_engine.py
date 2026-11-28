@@ -3,8 +3,10 @@
     PYTHONPATH=engine .venv/bin/python -m pytest tests
 """
 
+import queue
 import shutil
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -34,6 +36,24 @@ def el(res, kind, n=0):
     return [e for e in res["elements"] if e["kind"] == kind][n]
 
 
+_RENDER_PARITY_FIELDS = ("oid", "kind", "box", "parent", "children", "dividers", "host", "inner", "sourceBox",
+                         "figure", "scale", "grid", "points", "texts", "marks", "panel", "text", "auto",
+                         "detached", "sprite")
+
+
+def render_geometry(result, group):
+    return [{key: item.get(key) for key in _RENDER_PARITY_FIELDS} for item in result[group]]
+
+
+def drain_events(events):
+    drained = []
+    while True:
+        try:
+            drained.append(events.get_nowait())
+        except queue.Empty:
+            return drained
+
+
 def edit(s, **a):
     r = s.edit({"figure": "fig1", **a})
     assert r["ok"], r.get("error")
@@ -46,6 +66,339 @@ def test_render(session):
     assert [l["text"] for l in r["labels"]] == list("abcdef")
     assert all(Path(e["sprite"]["file"]).exists() for e in r["elements"])
     assert session.api_state()["figures"][0]["name"] == "fig1"
+
+
+def _single_figure_session(tmp_path, name="fig1"):
+    d = tmp_path / "demo"
+    shutil.copytree(ROOT / "tests" / "fixtures" / "demo", d,
+                    ignore=shutil.ignore_patterns(".fignimble", "__pycache__"))
+    for path in d.glob("fig*.py"):
+        if path.stem != name:
+            path.unlink()
+    return Session(str(d), sys.executable)
+
+
+def _demo_session(tmp_path):
+    d = tmp_path / "demo"
+    shutil.copytree(ROOT / "tests" / "fixtures" / "demo", d,
+                    ignore=shutil.ignore_patterns(".fignimble", "__pycache__"))
+    return Session(str(d), sys.executable)
+
+
+def test_quality_render_preserves_unrelated_background_job(tmp_path):
+    s = _single_figure_session(tmp_path)
+    try:
+        s._schedule_full("fig2", 12, False, s._revision, s._sig, "background", 10)
+        background = s._deferred_pending
+        s._schedule_full("fig1", 12, False, s._revision, s._sig, "quality", 10)
+
+        assert s._deferred_pending["name"] == "fig1"
+        assert s._deferred_background["fig2"] == background
+        assert s._pending_for("fig2", s._revision)
+    finally:
+        s.close()
+
+
+def test_preview_render_is_not_full_quality(tmp_path):
+    s = _single_figure_session(tmp_path)
+    try:
+        preview = s.worker.request({"cmd": "render", "project": str(s.project), "cache": str(s.cache),
+                                    "file": s.figure_file("fig1"), "pxPerMM": 12, "mode": "preview",
+                                    "revision": 17})
+        assert preview["quality"] == "preview"
+        assert preview["revision"] == 17
+        assert preview["qualityPending"] is True
+        assert preview["elements"] and preview["labels"]
+        assert all(Path(e["sprite"]["file"]).exists() for e in preview["elements"])
+        assert "thumb" not in preview and "warnings" not in preview
+
+        full = s.worker.request({"cmd": "render", "project": str(s.project), "cache": str(s.cache),
+                                 "file": s.figure_file("fig1"), "pxPerMM": 12, "revision": 17})
+        assert full["quality"] == "full"
+        assert full["qualityPending"] is False
+        assert full["revision"] == 17
+        assert Path(full["thumb"]).exists()
+        assert "warnings" in full
+    finally:
+        s.close()
+
+
+def test_preview_and_full_render_geometry_and_sprites_match(tmp_path):
+    s = _single_figure_session(tmp_path, "fig2")
+    try:
+        preview = s.worker.request({"cmd": "render", "project": str(s.project), "cache": str(s.cache),
+                                    "file": s.figure_file("fig2"), "pxPerMM": 12, "mode": "preview"})
+        full = s.worker.request({"cmd": "render", "project": str(s.project), "cache": str(s.cache),
+                                 "file": s.figure_file("fig2"), "pxPerMM": 12, "mode": "full"})
+
+        assert preview["labels"] and preview["elements"]
+        assert any(e["kind"] == "layout" and e["dividers"] for e in preview["elements"])
+        assert preview["elements"] == full["elements"]
+        assert preview["labels"] == full["labels"]
+        assert all(Path(sprite["file"]).exists()
+                   for result in (preview, full) for item in result["elements"] + result["labels"]
+                   if (sprite := item.get("sprite")))
+    finally:
+        s.close()
+
+
+def test_deferred_quality_is_discarded_after_render_target_changes(tmp_path):
+    s = _demo_session(tmp_path)
+    events = queue.Queue()
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    try:
+        s.quality_debounce = 0.01
+        s.on_event = events.put
+        s.api_figure({"name": "fig1", "pxPerMM": 12})
+        request = s.deferred_worker.request
+        finish = s._finish_deferred
+
+        def block_request(req, timeout=180):
+            started.set()
+            assert release.wait(15)
+            return request(req, timeout)
+
+        def track_finish(job, result, cache):
+            try:
+                return finish(job, result, cache)
+            finally:
+                finished.set()
+
+        s.deferred_worker.request = block_request
+        s._finish_deferred = track_finish
+        edited = s.edit({"figure": "fig1", "op": "move", "oids": ["1"], "dx": 1, "dy": 0,
+                         "pxPerMM": 12, "renderMode": "preview"})
+        assert edited["ok"] and started.wait(10)
+        revision = edited["figure"]["revision"]
+
+        target = s.api_figure({"name": "fig2", "pxPerMM": 12})
+        assert target.get("error") is None and s.current == "fig2"
+        release.set()
+        assert finished.wait(45)
+        assert not any(event.get("event") == "quality_ready" and event.get("revision") == revision
+                       for event in drain_events(events))
+    finally:
+        release.set()
+        s.close()
+
+
+@pytest.mark.parametrize("change", ["dark", "resolution"])
+def test_deferred_quality_is_discarded_after_dark_or_resolution_change(tmp_path, change):
+    s = _single_figure_session(tmp_path)
+    events = queue.Queue()
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    try:
+        s.quality_debounce = 0.01
+        s.on_event = events.put
+        s.api_figure({"name": "fig1", "pxPerMM": 12})
+        request = s.deferred_worker.request
+        finish = s._finish_deferred
+
+        def block_request(req, timeout=180):
+            started.set()
+            assert release.wait(15)
+            return request(req, timeout)
+
+        def track_finish(job, result, cache):
+            try:
+                return finish(job, result, cache)
+            finally:
+                finished.set()
+
+        s.deferred_worker.request = block_request
+        s._finish_deferred = track_finish
+        edited = s.edit({"figure": "fig1", "op": "move", "oids": ["1"], "dx": 1, "dy": 0,
+                         "pxPerMM": 12, "renderMode": "preview"})
+        assert edited["ok"] and started.wait(10)
+        revision = edited["figure"]["revision"]
+
+        target = ({"name": "fig1", "pxPerMM": 12, "dark": True} if change == "dark"
+                  else {"name": "fig1", "pxPerMM": 24})
+        rendered = s.api_figure(target)
+        assert rendered.get("error") is None
+        release.set()
+        assert finished.wait(45)
+        assert not any(event.get("event") == "quality_ready" and event.get("revision") == revision
+                       for event in drain_events(events))
+        current = s.renders["fig1"][2]
+        assert current["revision"] == revision
+        assert current["dark"] is (change == "dark")
+        assert current["pxPerMM"] == (12 if change == "dark" else 24)
+    finally:
+        release.set()
+        s.close()
+
+
+def test_deferred_cache_snapshot_does_not_hardlink_metadata(tmp_path):
+    s = _single_figure_session(tmp_path)
+    try:
+        pieces = s.cache / "pieces"
+        pieces.mkdir()
+        metadata = pieces / "panel.json"
+        entries = pieces / "panel.entries.json"
+        pdf = pieces / "panel.pdf"
+        metadata.write_text("original metadata")
+        entries.write_text("original entries")
+        pdf.write_bytes(b"immutable pdf")
+
+        snapshot = s._snapshot_cache({})
+        snapshot_metadata = snapshot / "pieces" / metadata.name
+        snapshot_entries = snapshot / "pieces" / entries.name
+        snapshot_pdf = snapshot / "pieces" / pdf.name
+        assert not metadata.samefile(snapshot_metadata)
+        assert not entries.samefile(snapshot_entries)
+        assert pdf.samefile(snapshot_pdf)
+
+        snapshot_metadata.write_text("deferred metadata")
+        snapshot_entries.write_text("deferred entries")
+        assert metadata.read_text() == "original metadata"
+        assert entries.read_text() == "original entries"
+    finally:
+        s.close()
+
+
+def test_preview_edit_rolls_back_when_resulting_figure_fails(tmp_path):
+    s = _single_figure_session(tmp_path)
+    try:
+        before = s.api_figure({"name": "fig1", "pxPerMM": 12})
+        source = (s.project / "fig1.py").read_text()
+        history_size = len(s.history)
+        after = s._after
+        calls = 0
+
+        def fail_post_edit(name, px=None, select_lines=None, render_mode="full"):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"figure": {"error": "simulated render failure"}}
+            return after(name, px, select_lines, render_mode)
+
+        s._after = fail_post_edit
+        result = s.edit({"figure": "fig1", "op": "move", "oids": ["1"], "dx": 1, "dy": 0,
+                         "pxPerMM": 12, "renderMode": "preview"})
+
+        assert result["ok"] is False
+        assert "that edit made the figure fail" in result["error"]
+        assert calls == 2
+        assert (s.project / "fig1.py").read_text() == source
+        assert len(s.history) == history_size
+        assert render_geometry(result["figure"], "elements") == render_geometry(before, "elements")
+        assert render_geometry(result["figure"], "labels") == render_geometry(before, "labels")
+    finally:
+        s.close()
+
+
+def test_preview_keeps_previous_quality_and_discards_stale_results(tmp_path):
+    s = _single_figure_session(tmp_path)
+    events = queue.Queue()
+    started, release = threading.Event(), threading.Event()
+    try:
+        s.quality_debounce = 0.03
+        s.on_event = events.put
+        previous = s.api_figure({"name": "fig1", "pxPerMM": 12})
+        assert previous["quality"] == "full"
+        old_warnings, old_thumb = previous.get("warnings", []), previous["thumb"]
+        original_source = (s.project / "fig1.py").read_text()
+
+        request = s.deferred_worker.request
+        calls = 0
+
+        def block_first(req, timeout=180):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                assert release.wait(15)
+            return request(req, timeout)
+
+        s.deferred_worker.request = block_first
+
+        first = s.edit({"figure": "fig1", "op": "move", "oids": ["1"], "dx": 1, "dy": 0,
+                        "pxPerMM": 12, "renderMode": "preview"})
+        assert first["ok"]
+        assert first["figure"]["quality"] == "preview"
+        assert first["figure"]["qualityPending"] is True
+        assert first["figure"]["warnings"] == old_warnings
+        assert first["figure"]["thumb"] == old_thumb
+        first_revision = first["figure"]["revision"]
+        first_source = (s.project / "fig1.py").read_text()
+        assert started.wait(10)
+        second = s.edit({"figure": "fig1", "op": "move", "oids": ["1"], "dx": 1, "dy": 0,
+                         "pxPerMM": 12, "renderMode": "preview"})
+        assert second["ok"]
+        latest_revision = second["figure"]["revision"]
+        assert latest_revision > first_revision
+        assert second["figure"]["quality"] == "preview"
+
+        state = s.api_state()["figures"][0]
+        assert state["qualityPending"] is True
+        assert state["thumb"] == old_thumb
+        release.set()
+        ready = None
+        while ready is None:
+            event = events.get(timeout=45)
+            if event.get("event") == "quality_ready" and event.get("figure") == "fig1":
+                ready = event
+            elif event.get("event") == "quality_failed":
+                pytest.fail(event["result"].get("qualityError", "quality check failed"))
+        assert ready["revision"] == latest_revision
+        assert ready["result"]["quality"] == "full"
+        assert ready["result"]["qualityPending"] is False
+        assert s.renders["fig1"][2]["revision"] == latest_revision
+        quality_thumb = ready["result"]["thumb"]
+        first_deferred_cache = s._deferred_cache_dirs["fig1"]
+        assert quality_thumb == str(s.cache / "out" / "fig1.thumb.png")
+        assert Path(quality_thumb).exists()
+
+        moved_source = (s.project / "fig1.py").read_text()
+        assert moved_source != original_source
+        undone = s.undo({"figure": "fig1", "pxPerMM": 12, "renderMode": "preview"})
+        assert undone["figure"]["quality"] == "preview"
+        assert (s.project / "fig1.py").read_text() == first_source
+        redone = s.redo_({"figure": "fig1", "pxPerMM": 12, "renderMode": "preview"})
+        assert redone["figure"]["quality"] == "preview"
+        assert (s.project / "fig1.py").read_text() == moved_source
+
+        output = tmp_path / "latest.pdf"
+        exported = s.export({"figure": "fig1", "path": str(output), "format": "pdf"})
+        assert exported.get("ok") is True
+        assert output.exists() and output.stat().st_size > 0
+        latest_revision = redone["figure"]["revision"]
+        latest_quality = None
+        while True:
+            event = events.get(timeout=45)
+            if event.get("event") == "quality_ready" and event.get("figure") == "fig1":
+                if event["revision"] == latest_revision:
+                    latest_quality = event["result"]
+                    break
+            elif event.get("event") == "quality_failed" and event.get("revision") == latest_revision:
+                pytest.fail(event["result"].get("qualityError", "quality check failed"))
+        assert not first_deferred_cache.exists()
+        assert latest_quality["thumb"] == quality_thumb
+        assert Path(quality_thumb).exists()
+
+        def fail_quality(req, timeout=180):
+            raise RuntimeError("simulated quality failure")
+
+        s.deferred_worker.request = fail_quality
+        failed = s.edit({"figure": "fig1", "op": "move", "oids": ["1"], "dx": 1, "dy": 0,
+                         "pxPerMM": 12, "renderMode": "preview"})
+        failed_revision = failed["figure"]["revision"]
+        while True:
+            event = events.get(timeout=45)
+            if event.get("event") == "quality_failed" and event.get("figure") == "fig1":
+                assert event["revision"] == failed_revision
+                assert event["result"]["qualityPending"] is False
+                assert event["result"]["qualityError"]
+                assert event["result"]["warnings"] == latest_quality["warnings"]
+                assert event["result"]["thumb"] == latest_quality["thumb"]
+                break
+        state = s.api_state()["figures"][0]
+        assert state["qualityPending"] is False
+        assert state["qualityError"]
+    finally:
+        release.set()
+        s.close()
 
 
 def test_move_and_undo(session):
