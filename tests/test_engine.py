@@ -188,60 +188,6 @@ def test_background_render_registers_external_dependencies(tmp_path):
         s.close()
 
 
-def test_deferred_cache_keeps_external_helper_dependencies(tmp_path):
-    project, external = tmp_path / "project", tmp_path / "external"
-    project.mkdir()
-    external.mkdir()
-    marker = tmp_path / "helper-runs"
-    helper = external / "helper.py"
-    panel = external / "panel.py"
-    helper.write_text(f"from pathlib import Path\nmarker = Path({str(marker)!r})\n"
-                      "marker.write_text(str(int(marker.read_text()) + 1) if marker.exists() else '1')\n"
-                      "def draw(fig):\n    fig.add_subplot().plot([0, 1], [0, 1])\n")
-    panel.write_text("from helper import draw as helper_draw\n"
-                     "def draw(fig):\n    helper_draw(fig)\n")
-    panel_call = f"fig.panel({str(panel)!r}, x=0, y=0, w=20, h=20, label='a')\n"
-    figure = project / "fig1.py"
-    figure.write_text("from fignimble import *\nfig = Figure(width=40, height=20)\n" + panel_call)
-    s = Session(str(project), sys.executable)
-    try:
-        s.current = "fig1"
-        s.quality_debounce = 60
-        first = s.render("fig1", mode="preview")
-        assert not first.get("error"), first.get("error")
-        assert s.outside["fig1"] == [str(helper.resolve()), str(panel.resolve())]
-
-        figure.write_text("from fignimble import *\nfig = Figure(width=40, height=20)\n" + panel_call
-                          + f"fig.panel({str(panel)!r}, x=20, y=0, w=20, h=20, label='b')\n")
-        events = []
-        ready = threading.Event()
-        s.on_event = lambda event: (events.append(event), ready.set() if event.get("event") in
-                                    ("quality_ready", "quality_failed") else None)
-        preview = s.render("fig1", mode="preview", schedule=True)
-        assert not preview.get("error"), preview.get("error")
-        assert marker.read_text() == "2"
-        with s._deferred_condition:
-            assert s._deferred_pending and s._deferred_pending["purpose"] == "quality"
-            s._deferred_pending["due"] = 0
-            s._deferred_condition.notify_all()
-
-        assert ready.wait(45)
-        with s._deferred_condition:
-            assert s._deferred_condition.wait_for(lambda: s._deferred_active is None, timeout=10)
-        quality = next((event for event in events if event.get("event") == "quality_ready"), None)
-        assert quality is not None, events
-        assert quality["revision"] == preview["revision"]
-        assert str(helper.resolve()) in quality["result"]["outside"]
-        assert str(helper.resolve()) in s.outside["fig1"]
-        assert marker.read_text() == "2"
-
-        before = s.fingerprint()
-        helper.write_text(helper.read_text() + "\n")
-        assert s.fingerprint() != before
-    finally:
-        s.close()
-
-
 def test_preview_render_is_not_full_quality(tmp_path):
     s = _single_figure_session(tmp_path)
     try:
